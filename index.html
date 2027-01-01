@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Motion test</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #12171a; color: #e6ebe8; font: 17px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 480px; margin: 0 auto; padding: 16px 16px 40px; }
+  h1 { font-size: 24px; margin: 0 0 12px; }
+  h2 { font-size: 17px; margin: 24px 0 8px; }
+  p { margin: 0 0 10px; color: #a9b5b0; }
+  canvas { width: 100%; max-height: 50vh; object-fit: contain; display: block; background: #182024; border-radius: 8px; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  #status { font-size: 20px; font-weight: 600; min-height: 58px; margin: 12px 0; color: #e6ebe8; }
+  .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  button { font: inherit; width: 100%; min-height: 48px; padding: 8px; color: #e6ebe8; background: #263137; border: 1px solid #40505a; border-radius: 8px; }
+  button:disabled { opacity: .5; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #ffb347; outline-offset: 2px; }
+  .main { background: #ffb347; border-color: #ffb347; color: #1b1408; font-weight: 600; }
+  label { display: block; margin: 14px 0 6px; }
+  input[type=range] { width: 100%; accent-color: #ffb347; }
+  input[type=checkbox] { accent-color: #ffb347; width: 22px; height: 22px; vertical-align: -5px; }
+  #dark { position: fixed; inset: 0; z-index: 10; background: #000; color: #6d7873; display: grid; place-items: center; text-align: center; padding: 24px; font-size: 24px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #dark[hidden] { display: none; }
+  #caught { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  #caught figure { margin: 0; }
+  #caught img { width: 100%; display: block; border-radius: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Motion test</h1>
+  <canvas id="view" width="360" height="480" aria-label="Camera picture with detected movement"></canvas>
+  <video id="video" muted playsinline></video>
+  <p id="status" role="status">Camera is off.</p>
+
+  <button id="start" class="main">Start camera and sound</button>
+
+  <h2>Check your earphones</h2>
+  <div class="row">
+    <button id="testLeft" disabled>Left</button><button id="testRight" disabled>Right</button><button id="testApproach" disabled>Approach</button>
+  </div>
+
+  <h2>Wear it</h2>
+  <p>After you start, you have 15 seconds to put the phone on your back, camera facing behind you. Two rising notes mean it is watching. Hold the screen for 2 seconds to stop.</p>
+  <button id="guard" class="main" disabled>Start</button>
+
+  <h2>Settings</h2>
+  <label for="sense">Sensitivity</label>
+  <input type="range" id="sense" min="1" max="10" value="6">
+  <label><input type="checkbox" id="swap"> Swap left and right</label>
+
+  <section id="replay" hidden>
+    <h2 id="replayTitle"></h2>
+    <p>These pictures disappear when you close or reload the page.</p>
+    <div id="caught"></div>
+  </section>
+</main>
+<div id="dark" hidden></div>
+
+<script id="logic">
+// Finds movement in small upright greyscale pictures. Column 0 is the wearer's left.
+const W = 48, H = 64;
+
+// Width of the middle 80% of the movement, which ignores a few stray pixels.
+function spread(counts, total) {
+  let sum = 0, first = -1;
+  for (let i = 0; i < counts.length; i++) {
+    sum += counts[i];
+    if (first < 0 && sum > total * 0.1) first = i;
+    if (sum >= total * 0.9) return i - first + 1;
+  }
+  return counts.length;
+}
+
+// Far away: quiet, low, slow. Very close: loud, high, fast.
+const pulseFor = close => ({ level: 0.35 + 0.65 * close, gap: 0.9 - 0.7 * close, ms: 130 + 40 * close });
+const distanceWord = close => close > 0.7 ? 'very close' : close > 0.35 ? 'getting close' : 'far away';
+
+// How far the whole picture slid between two frames, caused by the wearer swaying.
+// Large differences are capped so a moving person cannot outvote the background.
+const REACH = 4;
+function pictureShift(old, grey, light) {
+  let best = { dx: 0, dy: 0, cost: Infinity };
+  for (let dy = -REACH; dy <= REACH; dy++) for (let dx = -REACH; dx <= REACH; dx++) {
+    let cost = (Math.abs(dx) + Math.abs(dy)) * 20; // prefer "no shift" when unsure
+    for (let y = REACH; y < H - REACH; y += 2) for (let x = REACH; x < W - REACH; x++) {
+      cost += Math.min(30, Math.abs(grey[y * W + x] - old[(y + dy) * W + x + dx] - light));
+    }
+    if (cost < best.cost) best = { dx, dy, cost };
+  }
+  return best;
+}
+
+class MotionSense {
+  constructor() {
+    this.frames = [];
+    this.sensitivity = 6;
+    this.streak = 0;
+    this.alert = null;
+    this.until = 0;
+    this.close = 0;
+    this.selfMoving = false;
+    this.hits = new Uint8Array(W * H);
+  }
+
+  // turning: true/false from the phone's gyroscope, or null if it is not available.
+  update(time, grey, turning = null) {
+    this.frames.push(grey);
+    if (this.frames.length > 4) this.frames.shift();
+    this.hits.fill(0);
+    if (this.frames.length < 4) return null;
+    const old = this.frames[0];
+
+    let light = 0;
+    for (let i = 0; i < grey.length; i++) light += grey[i] - old[i];
+    light /= grey.length;
+    const shift = pictureShift(old, grey, light);
+
+    const threshold = 44 - 3 * this.sensitivity;
+    const edge = REACH + 1;
+    const moved = new Uint8Array(W * H);
+    for (let y = edge; y < H - edge; y++) for (let x = edge; x < W - edge; x++) {
+      // Compare with the nearby old pixels, so tiny leftover shifts do not count.
+      let low = 255, high = 0;
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+        const v = old[(y + shift.dy + j) * W + x + shift.dx + i];
+        if (v < low) low = v;
+        if (v > high) high = v;
+      }
+      const v = grey[y * W + x] - light;
+      if (v < low - threshold || v > high + threshold) moved[y * W + x] = 1;
+    }
+
+    let count = 0, sumX = 0;
+    const columns = new Uint16Array(W), rows = new Uint16Array(H);
+    for (let y = edge; y < H - edge; y++) for (let x = edge; x < W - edge; x++) {
+      const i = y * W + x;
+      if (!moved[i] || moved[i - 1] + moved[i + 1] + moved[i - W] + moved[i + W] < 2) continue;
+      this.hits[i] = 1; count++; sumX += x; columns[x]++; rows[y]++;
+    }
+
+    const share = count / ((W - 2 * edge) * (H - 2 * edge));
+    const slid = Math.max(Math.abs(shift.dx), Math.abs(shift.dy)) >= REACH;
+    this.selfMoving = (turning === null ? slid : turning) || share > 0.6;
+    if (this.selfMoving) {
+      this.streak = 0;
+      this.alert = null;
+      this.frames = [grey]; // start comparing afresh once the wearer is still
+      this.hits.fill(0);
+      return null;
+    }
+
+    if (count >= 8) this.streak++; else this.streak = 0;
+    if (this.streak >= 2) {
+      const middle = sumX / count / (W - 1);
+      const side = middle < 0.42 ? 'left' : middle > 0.58 ? 'right' : 'middle';
+      // Closer people look bigger. Height counts too, because the narrow picture cuts off
+      // people at the sides. Few moving pixels can never count as a big person.
+      const height = spread(rows, count) / (H - 2 * edge);
+      const box = height * spread(columns, count) / (W - 2 * edge);
+      const limit = Math.sqrt(share * 8);
+      const size = (Math.min(Math.sqrt(box), limit) + 0.7 * Math.min(height, limit)) / 2;
+      const target = Math.min(1, Math.max(0, (size - 0.15) / 0.42));
+      this.close += (target - this.close) * (target > this.close ? 0.3 : 0.06);
+      this.alert = { side, close: this.close };
+      this.until = time + 0.35;
+    }
+    if (time > this.until) this.alert = null;
+    if (time > this.until + 1.5) this.close = 0;
+    return this.alert;
+  }
+}
+</script>
+
+<script id="app">
+const $ = id => document.getElementById(id);
+const view = $('view').getContext('2d'), video = $('video');
+const small = document.createElement('canvas');
+small.width = W; small.height = H;
+const tiny = small.getContext('2d', { willReadFrequently: true });
+const sense = new MotionSense();
+const now = () => performance.now() / 1000;
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+let running = false, audio = null, lastPulse = 0, turnTime = -9, gyro = false, guard = null, wakeLock = null, holdTimer = 0;
+
+// ---- Sound ----
+function tone(pan, pitch, volume, ms, delay = 0) {
+  const t = audio.currentTime + delay;
+  const osc = audio.createOscillator(), gain = audio.createGain(), side = audio.createStereoPanner();
+  osc.type = 'triangle';
+  osc.frequency.value = pitch;
+  side.pan.value = pan;
+  gain.gain.setValueAtTime(0, t);
+  gain.gain.linearRampToValueAtTime(volume, t + 0.01);
+  gain.gain.linearRampToValueAtTime(0, t + ms / 1000);
+  osc.connect(gain).connect(side).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + ms / 1000 + 0.02);
+}
+function pulse(side, close) {
+  const p = pulseFor(close);
+  tone(side === 'left' ? -1 : side === 'right' ? 1 : 0, 300 + 300 * close, 0.35 * p.level, p.ms);
+  return p.gap;
+}
+$('testLeft').onclick = () => pulse('left', 0.5);
+$('testRight').onclick = () => pulse('right', 0.5);
+$('testApproach').onclick = async () => {
+  $('testApproach').disabled = true;
+  for (let t = 0; t < 4;) { const gap = pulse('middle', t / 4); await wait(gap * 1000); t += gap; }
+  $('testApproach').disabled = false;
+};
+
+// ---- Start: iPhone only allows sound, motion and camera after a tap ----
+$('start').onclick = async () => {
+  if (!navigator.mediaDevices) {
+    setText($('status'), 'No camera access here. Open this page in Safari from an https address.');
+    return;
+  }
+  $('start').disabled = true;
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+  audio ??= new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+  try {
+    if (window.DeviceMotionEvent?.requestPermission) await DeviceMotionEvent.requestPermission();
+  } catch {} // it still works without the motion sensor, only less precisely
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }
+    });
+    await video.play();
+    running = true;
+    $('start').textContent = 'Camera is on';
+    for (const id of ['testLeft', 'testRight', 'testApproach', 'guard']) $(id).disabled = false;
+  } catch (e) {
+    $('start').disabled = false;
+    setText($('status'), e.name === 'NotAllowedError'
+      ? 'The camera was blocked. Reload the page and allow it.'
+      : 'The camera could not start: ' + e.message);
+  }
+};
+window.addEventListener('devicemotion', e => {
+  const r = e.rotationRate;
+  if (!r || r.alpha === null) return;
+  gyro = true;
+  if (Math.hypot(r.alpha, r.beta, r.gamma) > 25) turnTime = now(); // degrees per second
+});
+$('sense').oninput = () => { sense.sensitivity = +$('sense').value; };
+
+// ---- Wearing it ----
+$('guard').onclick = async () => {
+  guard = { armAt: now() + 15, armed: false, lastTick: 16, events: [], current: null, lastSeen: 0 };
+  $('replay').hidden = true;
+  $('dark').hidden = false;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+};
+function stopGuard() {
+  if (!guard) return;
+  const { events, armed } = guard;
+  guard = null;
+  $('dark').hidden = true;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  if (!armed) return;
+  $('replayTitle').textContent = events.length === 0 ? 'Nobody was caught' : `Caught ${events.length} ${events.length === 1 ? 'time' : 'times'}`;
+  $('caught').replaceChildren(...events.map(e => {
+    const figure = document.createElement('figure'), img = new Image(), caption = document.createElement('figcaption');
+    img.src = e.photo;
+    caption.textContent = `${e.side[0].toUpperCase() + e.side.slice(1)}, ${distanceWord(e.close)}, after ${Math.round(e.after)} s`;
+    img.alt = caption.textContent;
+    figure.append(img, caption);
+    return figure;
+  }));
+  $('replay').hidden = false;
+  $('replay').scrollIntoView();
+}
+// A long press stops it, so your shirt or back cannot stop it by accident as easily.
+$('dark').addEventListener('pointerdown', () => { clearTimeout(holdTimer); holdTimer = setTimeout(stopGuard, 2000); });
+for (const type of ['pointerup', 'pointercancel']) $('dark').addEventListener(type, () => clearTimeout(holdTimer));
+$('dark').addEventListener('contextmenu', e => e.preventDefault());
+
+// iPhone pauses the page when it is hidden. Pick everything up again on return.
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden || !running) return;
+  audio.resume();
+  video.play().catch(() => {});
+  if (guard) try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+});
+
+function updateGuard(t, found, side) {
+  if (!guard.armed) {
+    const left = Math.max(0, Math.ceil(guard.armAt - t));
+    setText($('dark'), `Put the phone on your back: ${left}`);
+    if (left < guard.lastTick && left <= 5 && left > 0) tone(0, 300, 0.1, 60);
+    guard.lastTick = left;
+    if (t < guard.armAt) return;
+    guard.armed = true;
+    setText($('dark'), '');
+    tone(0, 400, 0.2, 180); tone(0, 600, 0.2, 250, 0.2);
+    lastPulse = t + 0.6;
+    return;
+  }
+  if (!found) return;
+  if (!guard.current || t - guard.lastSeen > 2) {
+    guard.current = { side, close: -1, after: t - guard.armAt, photo: '' };
+    guard.events.push(guard.current);
+    if (guard.events.length > 20) guard.events.shift();
+  }
+  guard.lastSeen = t;
+  if (found.close > guard.current.close + 0.03) {
+    guard.current.close = found.close;
+    guard.current.photo = $('view').toDataURL('image/jpeg', 0.8);
+  }
+}
+
+// ---- Main loop, about 12 times a second ----
+function tick() {
+  if (!running || video.readyState < 2) return;
+  const t = now();
+  // Mirrored: the camera looks behind you, so its left is your right.
+  tiny.setTransform(-1, 0, 0, 1, W, 0);
+  tiny.drawImage(video, 0, 0, W, H);
+  const rgba = tiny.getImageData(0, 0, W, H).data;
+  const grey = new Float32Array(W * H);
+  for (let i = 0; i < grey.length; i++) grey[i] = 0.3 * rgba[i * 4] + 0.59 * rgba[i * 4 + 1] + 0.11 * rgba[i * 4 + 2];
+
+  const found = sense.update(t, grey, gyro ? t - turnTime < 0.4 : null);
+  let side = found && found.side;
+  if (side && side !== 'middle' && $('swap').checked) side = side === 'left' ? 'right' : 'left';
+
+  // Sound only while wearing it, so setting it up stays quiet.
+  if (found && guard && guard.armed && t - lastPulse >= pulseFor(found.close).gap) { lastPulse = t; pulse(side, found.close); }
+
+  const c = $('view');
+  view.setTransform(-1, 0, 0, 1, c.width, 0);
+  view.drawImage(video, 0, 0, c.width, c.height);
+  view.setTransform(1, 0, 0, 1, 0, 0);
+  view.fillStyle = 'rgba(255,179,71,.6)';
+  const cw = c.width / W, ch = c.height / H;
+  for (let i = 0; i < W * H; i++) if (sense.hits[i]) view.fillRect((i % W) * cw, Math.floor(i / W) * ch, cw, ch);
+
+  if (guard) updateGuard(t, found, side);
+  setText($('status'),
+    sense.selfMoving ? 'You are moving. Hold still.' :
+    found ? `Movement${side === 'middle' ? '' : ' to the ' + side}: ${distanceWord(found.close)}` : 'All quiet.');
+}
+setInterval(tick, 80);
+</script>
+</body>
+</html>
